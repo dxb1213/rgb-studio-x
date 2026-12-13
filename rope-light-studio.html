@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rope Light Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#14110f;--panel:#1f1a17;--line:#352d28;--tx:#f3ece4;--mu:#a2958a;--ac:#ffb347}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 "Trebuchet MS","Segoe UI",system-ui,sans-serif;padding:16px;max-width:760px;margin-inline:auto}
+h1{font:700 26px/1.1 Georgia,"Times New Roman",serif;margin:4px 0 2px;letter-spacing:.3px}
+.sub{color:var(--mu);margin:0 0 14px}
+.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+button{font:inherit;color:var(--tx);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 13px;cursor:pointer}
+button:hover{border-color:var(--ac)}
+button:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+button.on{background:var(--ac);color:#1a1209;border-color:var(--ac);font-weight:700}
+button.main{background:var(--ac);color:#1a1209;border-color:var(--ac);font-weight:700}
+#status{color:var(--mu);font-size:13px}
+canvas{width:100%;height:64px;display:block;background:#0b0908;border:1px solid var(--line);border-radius:10px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;margin:12px 0}
+.row{display:grid;grid-template-columns:96px 1fr 38px;gap:10px;align-items:center;margin:6px 0}
+.row span:last-child{color:var(--mu);text-align:right;font-size:13px}
+input[type=range]{width:100%;accent-color:var(--ac)}
+input[type=color]{width:46px;height:34px;border:none;background:none;padding:0}
+.sw{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.sw i{width:28px;height:28px;border-radius:50%;border:2px solid var(--line);cursor:pointer}
+.tabs{display:flex;gap:6px;margin:14px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:7px}
+.grid button{text-align:left;padding:10px}
+.hide{display:none}
+.note{color:var(--mu);font-size:13px;margin:8px 0 0}
+</style>
+</head>
+<body>
+<h1>Rope Light Studio</h1>
+<p class="sub">Controls your MELK-OA10 light over Bluetooth, with extra effects and sound reaction.</p>
+
+<div class="bar">
+  <button class="main" id="conn">Connect light</button>
+  <button id="pwr">Turn off</button>
+  <span id="status">Not connected. The preview below works without the light.</span>
+</div>
+
+<canvas id="cv" width="800" height="80"></canvas>
+
+<div class="panel">
+  <div class="row"><span>Colour</span><div class="sw" id="sw"><input type="color" id="col" value="#ff3b30"></div><span></span></div>
+  <div class="row"><span>Brightness</span><input type="range" id="br" min="1" max="100" value="100"><span id="brv">100</span></div>
+  <div class="row"><span>Speed</span><input type="range" id="sp" min="1" max="100" value="50"><span id="spv">50</span></div>
+</div>
+
+<div class="tabs">
+  <button id="t0" class="on">Effects</button>
+  <button id="t1">Sound</button>
+  <button id="t2">Built-in</button>
+</div>
+
+<div id="p0" class="grid"></div>
+
+<div id="p1" class="hide">
+  <div class="panel">
+    <button id="mic" class="main">Start microphone</button>
+    <div class="row"><span>Sensitivity</span><input type="range" id="se" min="1" max="10" value="5"><span id="sev">5</span></div>
+    <div class="row"><span>Level</span><div style="height:10px;background:#0b0908;border-radius:5px;overflow:hidden"><div id="lvl" style="height:100%;width:0;background:var(--ac)"></div></div><span></span></div>
+    <p class="note">Sound modes use the colour you picked above. Use the microphone of the device running this page.</p>
+  </div>
+  <div class="grid" id="sndg"></div>
+</div>
+
+<div id="p2" class="hide">
+  <p class="note" style="margin-top:0">The light’s own effects, run by the controller itself. Names are best guesses. Try them and see.</p>
+  <div class="grid" id="hwg"></div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const clamp=(x,a=0,b=1)=>Math.min(b,Math.max(a,x));
+const hsv=(h,s=1,v=1)=>{h=((h%1)+1)%1*6;const i=Math.floor(h),f=h-i,p=v*(1-s),q=v*(1-f*s),t=v*(1-(1-f)*s);return[[v,t,p],[q,v,p],[p,v,t],[p,q,v],[t,p,v],[v,p,q]][i%6]};
+const rnd=x=>{const s=Math.sin(x*127.1+311.7)*43758.5453;return s-Math.floor(s)};
+const mul=(c,k)=>c.map(v=>v*k), K=[0,0,0];
+const hex2c=h=>[1,3,5].map(i=>parseInt(h.substr(i,2),16)/255);
+
+// ---------- Bluetooth ----------
+let chr=null,dev=null,busy=false,q=[],pending=null,powered=true,lastSent=null,lastT=0;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const status=t=>$('#status').textContent=t;
+async function pump(){
+  if(busy||!chr)return;busy=true;
+  while(chr&&(q.length||pending)){
+    let a;if(q.length)a=q.shift();else{a=pending;pending=null}
+    try{const d=new Uint8Array(a);chr.writeValueWithoutResponse?await chr.writeValueWithoutResponse(d):await chr.writeValue(d)}catch(e){}
+    await sleep(30);
+  }
+  busy=false;
+}
+const cmd=a=>{q.push(a);pump()};
+const frame=a=>{pending=a;pump()};
+const cmdPower=on=>cmd(on?[0x7e,0,4,0xf0,0,1,0xff,0,0xef]:[0x7e,0,4,0,0,0,0xff,0,0xef]);
+const cmdColor=(r,g,b)=>[0x7e,7,5,3,r,g,b,0x10,0xef];
+const cmdBright=v=>cmd([0x7e,4,1,v,1,0xff,0xff,0,0xef]);
+const cmdSpeed=v=>cmd([0x7e,4,2,v,0xff,0xff,0xff,0,0xef]);
+const cmdEffect=n=>cmd([0x7e,5,3,n,3,0xff,0xff,0,0xef]);
+
+async function connect(){
+  if(!navigator.bluetooth){status('Web Bluetooth is not available. Open this file in Chrome on Android or desktop.');return}
+  try{
+    dev=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[0xfff0,0xffe0,0xffd0,0xfee0,0xae00]});
+    dev.addEventListener('gattserverdisconnected',()=>{chr=null;status('Disconnected. Press Connect light to reconnect.');$('#conn').textContent='Connect light'});
+    status('Connecting…');
+    const srv=await dev.gatt.connect();
+    let pick=null;
+    for(const s of await srv.getPrimaryServices()){
+      for(const c of await s.getCharacteristics()){
+        const ok=c.properties.write||c.properties.writeWithoutResponse;
+        if(ok&&(!pick||/fff3|ffe1/.test(c.uuid)))pick=c;
+      }
+    }
+    if(!pick){status('Connected, but no writable channel was found.');return}
+    chr=pick;lastSent=null;
+    status('Connected to '+(dev.name||'light'));$('#conn').textContent='Connected';
+    cmdPower(true);powered=true;$('#pwr').textContent='Turn off';
+    if(mode.t==='hw')cmdEffect(mode.i);
+  }catch(e){status('Could not connect: '+(e.message||e))}
+}
+$('#conn').onclick=connect;
+$('#pwr').onclick=()=>{powered=!powered;cmdPower(powered);$('#pwr').textContent=powered?'Turn off':'Turn on'};
+
+// ---------- State ----------
+let base=hex2c('#ff3b30'),bright=1,spd=1.7;
+const N=40;
+let mode={t:'fx',i:1};
+
+// ---------- Software effects: f(T,i,N,c) -> [r,g,b] ----------
+const tr=[1,.55,.25];
+const FX=[
+ {n:'Solid',f:(T,i,N,c)=>c},
+ {n:'Comet, 3 bulbs',g:4,f:(T,i,N,c)=>{const h=(T*8)%(N+6),d=h-i;return d>=0&&d<3?mul(c,tr[Math.floor(d)]):mul(c,.03)}},
+ {n:'Comet bounce',g:4,f:(T,i,N,c)=>{const L=N+4,p=(T*8)%(2*L),h=p<L?p:2*L-p,d=Math.abs(i-h);return mul(c,d<3?1-d/3:.03)}},
+ {n:'Scanner',g:4,f:(T,i,N,c)=>{const p=(T*6)%(2*N-2),h=p<N?p:2*N-2-p;return mul(c,clamp(1-Math.abs(i-h)/3)+.02)}},
+ {n:'Colour wipe',g:1.5,f:(T,i,N,c)=>{const k=(T*8)%(2*N),on=k<N?i<k:i>=k-N;return on?c:mul(c,.02)}},
+ {n:'Theatre chase',g:2,f:(T,i,N,c)=>(i+Math.floor(T*4))%3===0?c:mul(c,.03)},
+ {n:'Rainbow wave',f:(T,i,N)=>hsv(T*.1+i/N)},
+ {n:'Colour cycle',f:(T)=>hsv(T*.1)},
+ {n:'Breathing',f:(T,i,N,c)=>mul(c,.5+.5*Math.sin(T*2))},
+ {n:'Heartbeat',f:(T,i,N,c)=>{const p=(T*.8)%1;return mul(c,clamp(Math.exp(-((p-.1)**2)/.002)+.7*Math.exp(-((p-.3)**2)/.003)+.03))}},
+ {n:'Strobe',f:(T,i,N,c)=>Math.floor(T*6)%2?c:K},
+ {n:'Twinkle',g:2,f:(T,i,N,c)=>mul(c,Math.pow(Math.max(0,Math.sin(T*2+rnd(i*7.1)*6.28)),12))},
+ {n:'Fire',f:(T,i)=>{const v=.35+.65*rnd(i*3+Math.floor(T*12));return[v,v*.3,0]}},
+ {n:'Candle',f:(T)=>{const v=.6+.4*rnd(Math.floor(T*10));return[v,v*.5,v*.08]}},
+ {n:'Lightning',f:(T,i,N,c)=>rnd(Math.floor(T*10))>.93?[1,1,1]:mul(c,.05)},
+ {n:'Police',f:(T,i,N)=>{const ph=Math.floor(T*5)%2,on=(T*5)%1<.6;return on?((i<N/2)===(ph===0)?[1,0,0]:[0,0,1]):K}},
+ {n:'Aurora',f:(T,i,N)=>hsv(.35+.25*Math.sin(T*.5+i/N*3),1,clamp(.55+.45*Math.sin(T+i/N*5)))},
+ {n:'Ocean',f:(T,i,N)=>hsv(.5+.1*Math.sin(T*.7+i/N*4),1,.4+.6*(.5+.5*Math.sin(T*1.5-i/N*6)))},
+ {n:'Sunset',f:(T,i,N)=>hsv(.12*(.5+.5*Math.sin(T*.3+i/N*2)),1,1)},
+ {n:'Disco',f:(T)=>hsv(rnd(Math.floor(T*3)))},
+ {n:'Fade to opposite',f:(T,i,N,c)=>{const k=.5+.5*Math.sin(T);return c.map(v=>v*(1-k)+(1-v)*k)}}
+];
+
+// ---------- Sound ----------
+const A={ctx:null,an:null,buf:null,on:false,avg:.05,peak:.2,beatAt:0,bass:0,level:0,beat:false};
+async function startMic(){
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    A.ctx=new (window.AudioContext||window.webkitAudioContext)();
+    const src=A.ctx.createMediaStreamSource(s);A.an=A.ctx.createAnalyser();A.an.fftSize=512;A.an.smoothingTimeConstant=.5;
+    src.connect(A.an);A.buf=new Uint8Array(A.an.frequencyBinCount);A.on=true;$('#mic').textContent='Microphone on';
+  }catch(e){status('Microphone blocked: '+(e.message||e))}
+}
+$('#mic').onclick=startMic;
+function audioTick(now){
+  A.beat=false;if(!A.on)return;
+  A.an.getByteFrequencyData(A.buf);
+  let b=0,l=0;for(let i=1;i<=5;i++)b+=A.buf[i];b/=5*255;
+  for(let i=1;i<60;i++)l+=A.buf[i];l/=59*255;
+  A.peak=Math.max(A.peak*.995,b,.15);A.bass=clamp(b/A.peak);A.level=clamp(l/Math.max(.1,A.peak*.6));
+  const sens=+$('#se').value,ratio=1.9-sens*.1;
+  if(b>A.avg*ratio&&b>.08&&now-A.beatAt>150){A.beat=true;A.beatAt=now}
+  A.avg=A.avg*.94+b*.06;
+  $('#lvl').style.width=(A.level*100)+'%';
+}
+const S={comets:[],flash:0,hue:0,col:[1,1,1],hh:0};
+const SND=[
+ {n:'Comet on beat, 3 bulbs',g:4,f:(dt,N,c)=>{
+   if(A.beat)S.comets.push(0);
+   S.comets=S.comets.map(p=>p+dt*N*1.1*(spd/1.7+.3)).filter(p=>p<N+4);
+   return Array.from({length:N},(_,i)=>{let v=0;for(const p of S.comets){const d=p-i;if(d>=0&&d<3)v=Math.max(v,tr[Math.floor(d)])}return mul(c,v+.02)})}},
+ {n:'Pulse on beat',f:(dt,N,c)=>{if(A.beat)S.flash=1;S.flash*=Math.exp(-dt*6);return Array(N).fill(mul(c,.03+S.flash))}},
+ {n:'Beat random colour',f:(dt,N)=>{if(A.beat){S.flash=1;S.col=hsv(Math.random())}S.flash*=Math.exp(-dt*5);return Array(N).fill(mul(S.col,.03+S.flash))}},
+ {n:'Volume meter',g:1.5,f:(dt,N,c)=>{const lit=A.level*N;return Array.from({length:N},(_,i)=>i<lit?c:mul(c,.02))}},
+ {n:'Bass glow',f:(dt,N,c)=>Array(N).fill(mul(c,.03+.97*A.bass))},
+ {n:'Rainbow bass',f:(dt,N)=>{S.hue+=dt*.08+A.bass*dt*.4;return Array.from({length:N},(_,i)=>hsv(S.hue+i/N*.3,1,clamp(.06+A.bass)))}},
+ {n:'Strobe on beat',f:(dt,N,c)=>{if(A.beat)S.flash=1;S.flash=Math.max(0,S.flash-dt*8);return Array(N).fill(S.flash>.5?c:K)}}
+];
+
+// ---------- UI build ----------
+const mk=(el,list,type,off=0)=>list.forEach((e,i)=>{const b=document.createElement('button');b.textContent=e.n;b.dataset.t=type;b.dataset.i=i+off;b.onclick=()=>pick(type,i+off);el.appendChild(b)});
+mk($('#p0'),FX,'fx');mk($('#sndg'),SND,'snd');
+const HW=['Seven colour jump','Fade slow','Fade fast','Colour pulse','Strobe mix','Gradient','Jump mix','Flicker','Wave','Fade A'];
+const hwNames={0x87:'Pulse red',0x88:'Pulse green',0x89:'Pulse blue',0x8a:'Pulse yellow',0x8b:'Pulse cyan',0x8c:'Pulse purple',0x8d:'Pulse white',0x8e:'Red and green',0x8f:'Red and blue',0x90:'Green and blue',0x91:'Seven colour strobe',0x92:'Red strobe',0x93:'Green strobe',0x94:'Blue strobe',0x95:'Yellow strobe',0x96:'Cyan strobe',0x97:'Purple strobe',0x98:'White strobe',0x99:'Seven colour jump',0x9a:'Rainbow jump',0x9b:'Fade mix',0x9c:'Fade all'};
+for(let n=0x80;n<=0x9c;n++){const b=document.createElement('button');b.textContent=hwNames[n]||('Built-in #'+(n-0x7f));b.dataset.t='hw';b.dataset.i=n;b.onclick=()=>pick('hw',n);$('#hwg').appendChild(b)}
+function mark(){document.querySelectorAll('.grid button').forEach(b=>b.classList.toggle('on',b.dataset.t===mode.t&&+b.dataset.i===mode.i))}
+function pick(t,i){
+  mode={t,i};mark();lastSent=null;
+  if(t==='hw'){cmdEffect(i);cmdSpeed(+$('#sp').value)}
+  if(t==='snd'&&!A.on)status('Press “Start microphone” on the Sound tab.');
+}
+['t0','t1','t2'].forEach((id,k)=>$('#'+id).onclick=()=>{
+  [0,1,2].forEach(j=>{$('#t'+j).classList.toggle('on',j===k);$('#p'+j).classList.toggle('hide',j!==k)});
+});
+const sw=$('#sw');
+['#ff3b30','#ff8a00','#ffd60a','#30d158','#00e5ff','#2d6bff','#bf5af2','#ff2d9b','#ffffff'].forEach(h=>{const i=document.createElement('i');i.style.background=h;i.onclick=()=>{$('#col').value=h;base=hex2c(h)};sw.appendChild(i)});
+$('#col').oninput=e=>base=hex2c(e.target.value);
+$('#br').oninput=e=>{bright=e.target.value/100;$('#brv').textContent=e.target.value};
+$('#sp').oninput=e=>{spd=.2+e.target.value/100*3;$('#spv').textContent=e.target.value;if(mode.t==='hw')cmdSpeed(+e.target.value)};
+$('#se').oninput=e=>$('#sev').textContent=e.target.value;
+spd=.2+.5*3;
+
+// ---------- Main loop ----------
+const cv=$('#cv'),g=cv.getContext('2d');
+let t0=performance.now(),tp=t0,T=0;
+function draw(leds){
+  g.clearRect(0,0,cv.width,cv.height);const w=cv.width/N;
+  leds.forEach((c,i)=>{const col='rgb('+c.map(v=>Math.round(clamp(v*bright)*255)).join(',')+')';
+    g.shadowColor=col;g.shadowBlur=14;g.fillStyle=col;g.beginPath();g.arc(w*(i+.5),cv.height/2,w*.3,0,6.283);g.fill()});
+}
+function tick(){
+  const now=performance.now(),dt=Math.min(.2,(now-tp)/1000);tp=now;T+=dt*spd;
+  audioTick(now);
+  let leds,gain=1;
+  if(mode.t==='fx'){const e=FX[mode.i];gain=e.g||1;leds=Array.from({length:N},(_,i)=>e.f(T,i,N,base))}
+  else if(mode.t==='snd'){const e=SND[mode.i];gain=e.g||1;leds=e.f(dt,N,base)}
+  else{leds=Array(N).fill(base.map(v=>v*.15))}
+  draw(leds);
+  if(mode.t==='hw'||!chr||!powered)return;
+  const m=[0,0,0];leds.forEach(c=>{m[0]+=c[0];m[1]+=c[1];m[2]+=c[2]});
+  const out=m.map(v=>Math.round(clamp(v/N*gain*bright)*255));
+  const diff=lastSent?Math.abs(out[0]-lastSent[0])+Math.abs(out[1]-lastSent[1])+Math.abs(out[2]-lastSent[2]):99;
+  if(diff>3||(now-lastT>1500&&diff>0)){frame(cmdColor(out[0],out[1],out[2]));lastSent=out;lastT=now}
+}
+setInterval(tick,50);
+pick('fx',1);
+</script>
+</body>
+</html>
